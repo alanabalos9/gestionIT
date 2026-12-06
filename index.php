@@ -2,6 +2,9 @@
 session_start();
 require_once 'db.php'; // Conexión a la base de datos
 
+// Bandera para habilitar/deshabilitar el acceso demo rápido en la muestra
+$habilitar_demo_login = true;
+
 // Importar clases de PHPMailer
 use PHPMailer\PHPMailer\PHPMailer;
 use PHPMailer\PHPMailer\Exception;
@@ -66,9 +69,11 @@ function enviarCorreo($destinatario, $asunto, $cuerpo, $replyTo = null) {
 // Consulta para obtener dinámicamente las áreas/sectores existentes en la base de datos
 $res_areas_select = $conexion->query("SELECT DISTINCT area FROM usuarios WHERE area IS NOT NULL AND area != '' ORDER BY area ASC");
 $opciones_sectores = "";
-while($ar = $res_areas_select->fetch_assoc()){
-    $nombre_area = htmlspecialchars($ar['area'], ENT_QUOTES);
-    $opciones_sectores .= "<option value='{$nombre_area}'>{$nombre_area}</option>";
+if ($res_areas_select) {
+    while($ar = $res_areas_select->fetch_assoc()){
+        $nombre_area = htmlspecialchars($ar['area'], ENT_QUOTES);
+        $opciones_sectores .= "<option value='{$nombre_area}'>{$nombre_area}</option>";
+    }
 }
 
 // ENDPOINT AJAX: ENVIAR CONSULTA DESDE LA TERMINAL DE AYUDA (BOT)
@@ -101,6 +106,53 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_GET['action']) && $_GET['act
         echo json_encode(['success' => false, 'message' => 'No se pudo enviar el correo de soporte.']);
     }
     exit();
+}
+
+// 0. LÓGICA DE LOGIN DEMO AUTOMÁTICO POR ROL
+if ($habilitar_demo_login && $_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['btn_demo_login'])) {
+    $rol_solicitado = strtolower(trim($_POST['demo_rol'] ?? ''));
+
+    $roles_equivalentes = [];
+    if ($rol_solicitado === 'administrador' || $rol_solicitado === 'admin') {
+        $roles_equivalentes = ['administrador', 'admin', 'administrador global'];
+    } elseif ($rol_solicitado === 'tecnico' || $rol_solicitado === 'técnico') {
+        $roles_equivalentes = ['tecnico', 'técnico', 'tecnico ti', 'técnico ti'];
+    } elseif ($rol_solicitado === 'operario' || $rol_solicitado === 'operativo') {
+        $roles_equivalentes = ['operario', 'operativo', 'usuario'];
+    }
+
+    if (!empty($roles_equivalentes)) {
+        $placeholders = implode(',', array_fill(0, count($roles_equivalentes), '?'));
+        $types = str_repeat('s', count($roles_equivalentes));
+
+        $stmt_demo = $conexion->prepare(
+            "SELECT id, usuario, rol, foto_perfil 
+             FROM usuarios 
+             WHERE LOWER(TRIM(rol)) IN ($placeholders) 
+             ORDER BY id ASC 
+             LIMIT 1"
+        );
+        $stmt_demo->bind_param($types, ...$roles_equivalentes);
+        $stmt_demo->execute();
+        $res_demo = $stmt_demo->get_result();
+
+        if ($row_demo = $res_demo->fetch_assoc()) {
+            session_regenerate_id(true);
+            $_SESSION['usuario_id'] = $row_demo['id'];
+            $_SESSION['usuario']    = $row_demo['usuario'];
+            $_SESSION['rol']        = $row_demo['rol'];
+            $_SESSION['foto_perfil'] = !empty($row_demo['foto_perfil']) ? $row_demo['foto_perfil'] : 'default.png';
+            $_SESSION['forzar_cambio_clave'] = false;
+            $_SESSION['modo_demo'] = true;
+
+            header("Location: dashboard.php");
+            exit();
+        } else {
+            $error = "Demo no disponible: no se encontró ningún usuario con rol '{$rol_solicitado}' en la base de datos.";
+        }
+    } else {
+        $error = "Rol demo no válido.";
+    }
 }
 
 // 1. LÓGICA DE LOGIN NORMAL
@@ -140,6 +192,7 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['btn_login'])) {
                 $_SESSION['rol']        = $row['rol'];
                 $_SESSION['foto_perfil'] = !empty($row['foto_perfil']) ? $row['foto_perfil'] : 'default.png';
                 $_SESSION['forzar_cambio_clave'] = false;
+                $_SESSION['modo_demo'] = false;
                 
                 if ($dias_restantes <= 7) {
                     $_SESSION['mostrar_alerta_clave'] = true;
@@ -234,13 +287,11 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['btn_registrar_usuario'
     $area            = trim($_POST['area']);
     $pass1           = $_POST['nueva_password'];
 
-    // Forzar que el modal vuelva a abrirse para mostrar resultados
     $mostrar_modal_registro = true;
 
     if (!validarFormatoPassword($pass1)) {
         $error = "Error de complejidad: La clave debe tener entre 8 y 16 caracteres, incluir al menos una mayúscula, una minúscula, un número y un carácter especial.";
     } else {
-        // Procesamiento de foto de perfil
         $nombre_foto = 'default.png';
         if (isset($_FILES['foto_perfil']) && $_FILES['foto_perfil']['error'] === UPLOAD_ERR_OK) {
             $fileTmpPath   = $_FILES['foto_perfil']['tmp_name'];
@@ -258,7 +309,6 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['btn_registrar_usuario'
             }
         }
 
-        // Verificar duplicados (Usuario, Email o DNI)
         $stmt_check = $conexion->prepare("SELECT id FROM usuarios WHERE usuario = ? OR email = ? OR dni = ?");
         $stmt_check->bind_param("sss", $nuevo_user, $email, $dni);
         $stmt_check->execute();
@@ -286,30 +336,24 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['btn_registrar_usuario'
 if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['btn_baja_usuario'])) {
     $id_baja = $_POST['id_baja'];
     
-    // Iniciar transacción para asegurar consistencia
     $conexion->begin_transaction();
     
     try {
-        // 1. Liberar los tickets donde este usuario era el técnico asignado
         $stmt_liberar_tec = $conexion->prepare("UPDATE tickets SET tecnico_id = NULL WHERE tecnico_id = ?");
         $stmt_liberar_tec->bind_param("i", $id_baja);
         $stmt_liberar_tec->execute();
 
-        // 2. Liberar los tickets donde este usuario era el solicitante
         $stmt_liberar_sol = $conexion->prepare("UPDATE tickets SET solicitante_id = NULL WHERE solicitante_id = ?");
         $stmt_liberar_sol->bind_param("i", $id_baja);
         $stmt_liberar_sol->execute();
 
-        // 3. Proceder a eliminar al usuario de la base de datos con seguridad
         $stmt_del = $conexion->prepare("DELETE FROM usuarios WHERE id = ?");
         $stmt_del->bind_param("i", $id_baja);
         $stmt_del->execute();
 
-        // Confirmar transacción si todo sale bien
         $conexion->commit();
         $success = "El usuario ha sido dado de baja del sistema con éxito.";
     } catch (Exception $e) {
-        // Revertir cambios en caso de fallo
         $conexion->rollback();
         $error = "Error de sistema: No se pudo eliminar el registro de la red. " . $e->getMessage();
         $mostrar_modal_baja = true;
@@ -506,12 +550,13 @@ if (isset($_GET['action']) && $_GET['action'] == 'buscar_nodo_editar' && isset($
             background-attachment: fixed;
             font-family: 'Plus Jakarta Sans', sans-serif;
             color: white;
-            height: 100vh;
+            min-height: 100vh;
             display: flex;
             align-items: center;
             justify-content: center;
             margin: 0;
-            overflow: hidden;
+            padding: 20px 0;
+            overflow-x: hidden;
             position: relative;
         }
 
@@ -534,7 +579,6 @@ if (isset($_GET['action']) && $_GET['action'] == 'buscar_nodo_editar' && isset($
             pointer-events: none;
         }
 
-        /* OVERLAY DE CARGA GLOBAL CON SPINNER */
         #global-loading-overlay {
             position: fixed;
             top: 0; left: 0; width: 100%; height: 100%;
@@ -569,9 +613,9 @@ if (isset($_GET['action']) && $_GET['action'] == 'buscar_nodo_editar' && isset($
             backdrop-filter: blur(20px);
             border: 1px solid rgba(56, 189, 248, 0.3);
             border-radius: 28px;
-            padding: 40px 50px;
+            padding: 35px 45px;
             width: 100%;
-            max-width: 440px;
+            max-width: 450px;
             box-shadow: 0 25px 60px rgba(0, 0, 0, 0.8);
             animation: fadeIn 0.8s ease;
         }
@@ -609,7 +653,6 @@ if (isset($_GET['action']) && $_GET['action'] == 'buscar_nodo_editar' && isset($
             color: white;
         }
 
-        /* Estilo para el botón del ojito en los inputs */
         .input-group .btn-toggle-password {
             background: rgba(2, 6, 23, 0.7);
             border: 1px solid rgba(255, 255, 255, 0.15);
@@ -630,7 +673,7 @@ if (isset($_GET['action']) && $_GET['action'] == 'buscar_nodo_editar' && isset($
             color: var(--deep-space);
             font-weight: 800;
             border-radius: 14px;
-            padding: 15px;
+            padding: 14px;
             width: 100%;
             border: none;
             text-transform: uppercase;
@@ -650,7 +693,7 @@ if (isset($_GET['action']) && $_GET['action'] == 'buscar_nodo_editar' && isset($
             color: var(--neon-blue);
             font-weight: 700;
             border-radius: 14px;
-            padding: 12px;
+            padding: 11px;
             width: 100%;
             border: 1px solid rgba(56, 189, 248, 0.4);
             text-transform: uppercase;
@@ -664,10 +707,62 @@ if (isset($_GET['action']) && $_GET['action'] == 'buscar_nodo_editar' && isset($
             color: white;
         }
 
+        /* Estilos rápidos para acceso demo */
+        .demo-box {
+            background: rgba(2, 6, 23, 0.65);
+            border: 1px dashed rgba(56, 189, 248, 0.35);
+            border-radius: 18px;
+            padding: 14px;
+            margin-top: 18px;
+        }
+
+        .demo-title {
+            font-size: 0.7rem;
+            letter-spacing: 1.5px;
+            text-transform: uppercase;
+            color: #94a3b8;
+            font-weight: 700;
+        }
+
+        .btn-demo {
+            border-radius: 12px;
+            padding: 9px 8px;
+            font-size: 0.76rem;
+            font-weight: 700;
+            border: 1px solid rgba(255, 255, 255, 0.14);
+            background: rgba(15, 23, 42, 0.9);
+            color: #e2e8f0;
+            transition: all 0.25s ease;
+            display: flex;
+            flex-direction: column;
+            align-items: center;
+            gap: 4px;
+        }
+
+        .btn-demo:hover {
+            transform: translateY(-2px);
+            color: #fff;
+        }
+
+        .btn-demo-admin:hover {
+            border-color: #f43f5e;
+            box-shadow: 0 0 15px rgba(244, 63, 94, 0.35);
+        }
+
+        .btn-demo-tec:hover {
+            border-color: #38bdf8;
+            box-shadow: 0 0 15px rgba(56, 189, 248, 0.35);
+        }
+
+        .btn-demo-op:hover {
+            border-color: #10b981;
+            box-shadow: 0 0 15px rgba(16, 185, 129, 0.35);
+        }
+
         .status-alert {
             border-radius: 14px;
-            padding: 18px;
-            margin-bottom: 25px;
+            padding: 16px;
+            margin-bottom: 20px;
             font-size: 0.85rem;
             font-weight: 600;
             display: flex;
@@ -745,7 +840,7 @@ if (isset($_GET['action']) && $_GET['action'] == 'buscar_nodo_editar' && isset($
     </div>
 
     <div class="login-card">
-        <div class="text-center mb-5">
+        <div class="text-center mb-4">
             <h1 class="logo-text h2 mb-1">NEO ADMIN</h1>
             <p class="text-white-50 small text-uppercase fw-light" style="letter-spacing: 2px;">Protocolo de Autenticación</p>
         </div>
@@ -763,7 +858,7 @@ if (isset($_GET['action']) && $_GET['action'] == 'buscar_nodo_editar' && isset($
         <?php endif; ?>
 
         <form action="index.php" method="POST">
-            <div class="mb-4">
+            <div class="mb-3">
                 <label class="form-label small text-white-50 fw-bold ms-1">USUARIO O EMAIL</label>
                 <div class="input-group">
                     <span class="input-group-text bg-transparent border-0 text-white-50"><i class="bi bi-person-badge"></i></span>
@@ -781,9 +876,9 @@ if (isset($_GET['action']) && $_GET['action'] == 'buscar_nodo_editar' && isset($
                 </div>
             </div>
             
-            <button type="submit" name="btn_login" class="btn-neon mt-2 mb-3">ACCEDER AL SISTEMA</button>
+            <button type="submit" name="btn_login" class="btn-neon mb-3">ACCEDER AL SISTEMA</button>
             
-            <button type="button" class="btn-outline-neon mb-4" data-bs-toggle="modal" data-bs-target="#modalFiltroAdmin">
+            <button type="button" class="btn-outline-neon mb-3" data-bs-toggle="modal" data-bs-target="#modalFiltroAdmin">
                 <i class="bi bi-person-plus-fill me-2"></i>Crear nuevo usuario
             </button>
             
@@ -791,6 +886,45 @@ if (isset($_GET['action']) && $_GET['action'] == 'buscar_nodo_editar' && isset($
                 <a href="#" class="text-decoration-none small text-white-50" style="transition:0.3s" onmouseover="this.style.color='#38bdf8'" onmouseout="this.style.color='rgba(255,255,255,0.5)'" data-bs-toggle="modal" data-bs-target="#modalRecuperar">¿Olvidaste tu contraseña?</a>
             </div>
         </form>
+
+        <?php if ($habilitar_demo_login): ?>
+        <!-- ACCESO DEMO AUTOMÁTICO PARA MUESTRA -->
+        <div class="demo-box">
+            <div class="d-flex justify-content-between align-items-center mb-2">
+                <span class="demo-title"><i class="bi bi-lightning-charge-fill text-warning me-1"></i>Acceso Rápido Demo</span>
+                <span class="badge bg-dark text-info border border-info-subtle" style="font-size: 0.65rem;">1-CLICK</span>
+            </div>
+            <div class="row g-2">
+                <div class="col-4">
+                    <form action="index.php" method="POST" class="m-0">
+                        <input type="hidden" name="demo_rol" value="administrador">
+                        <button type="submit" name="btn_demo_login" class="btn btn-demo btn-demo-admin w-100" title="Ingreso automático como Administrador">
+                            <i class="bi bi-shield-shaded text-danger fs-6"></i>
+                            <span>Admin</span>
+                        </button>
+                    </form>
+                </div>
+                <div class="col-4">
+                    <form action="index.php" method="POST" class="m-0">
+                        <input type="hidden" name="demo_rol" value="tecnico">
+                        <button type="submit" name="btn_demo_login" class="btn btn-demo btn-demo-tec w-100" title="Ingreso automático como Técnico TI">
+                            <i class="bi bi-wrench-adjustable text-info fs-6"></i>
+                            <span>Técnico</span>
+                        </button>
+                    </form>
+                </div>
+                <div class="col-4">
+                    <form action="index.php" method="POST" class="m-0">
+                        <input type="hidden" name="demo_rol" value="operario">
+                        <button type="submit" name="btn_demo_login" class="btn btn-demo btn-demo-op w-100" title="Ingreso automático como Operario">
+                            <i class="bi bi-person-workspace text-success fs-6"></i>
+                            <span>Operario</span>
+                        </button>
+                    </form>
+                </div>
+            </div>
+        </div>
+        <?php endif; ?>
     </div>
 
     <!-- MODAL CAMBIO CLAVE EXPIRADA -->
@@ -890,7 +1024,6 @@ if (isset($_GET['action']) && $_GET['action'] == 'buscar_nodo_editar' && isset($
                         <p class="text-white-50 small">Complete los campos de identidad solicitados para el registro en la infraestructura.</p>
                     </div>
 
-                    <!-- NOTIFICACIONES DE ÉXITO O ERROR DENTRO DEL MODAL -->
                     <?php if($error && $mostrar_modal_registro): ?>
                         <div class="status-alert alert-danger mb-4">
                             <i class="bi bi-exclamation-triangle-fill fs-5"></i> <?php echo $error; ?>
@@ -1179,7 +1312,6 @@ if (isset($_GET['action']) && $_GET['action'] == 'buscar_nodo_editar' && isset($
 
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
     <script>
-        // Función para alternar la visibilidad de las contraseñas con el ícono del ojo
         function togglePassword(idInput, idIcono) {
             const input = document.getElementById(idInput);
             const icono = document.getElementById(idIcono);
