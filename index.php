@@ -251,6 +251,25 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['btn_cambiar_clave_expi
     }
 }
 
+// 2.0 ACCESO DEMO DE ADMINISTRADOR PARA GESTIÓN DE USUARIOS (SIN CLAVE NI CONTRASEÑA)
+if ($habilitar_demo_login && $_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['btn_demo_verificar_admin'])) {
+    $stmt_demo_admin = $conexion->prepare(
+        "SELECT id, usuario, rol 
+         FROM usuarios 
+         WHERE LOWER(TRIM(rol)) IN ('administrador', 'admin', 'administrador global') 
+         ORDER BY id ASC 
+         LIMIT 1"
+    );
+    $stmt_demo_admin->execute();
+    $res_demo_admin = $stmt_demo_admin->get_result();
+
+    if ($row_demo_admin = $res_demo_admin->fetch_assoc()) {
+        $mostrar_modal_registro = true;
+    } else {
+        $error = "Demo no disponible: no se encontró ningún Administrador en la base de datos.";
+    }
+}
+
 // 2. VERIFICACIÓN DE CREDENCIALES DE ADMINISTRADOR
 if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['btn_verificar_admin'])) {
     $admin_user = trim($_POST['admin_usuario']);
@@ -264,7 +283,7 @@ if ($_SERVER["REQUEST_METHOD"] == "POST" && isset($_POST['btn_verificar_admin'])
     if ($row = $resultado->fetch_assoc()) {
         if (password_verify($admin_pass, $row['password']) || $admin_pass == $row['password']) {
             $rol_limpio = strtolower(trim($row['rol']));
-            if ($rol_limpio == 'admin' || $rol_limpio == 'administrador') {
+            if ($rol_limpio == 'admin' || $rol_limpio == 'administrador' || $rol_limpio == 'administrador global') {
                 $mostrar_modal_registro = true; 
             } else {
                 $error = "Acceso denegado: Su cuenta no posee privilegios de Administrador.";
@@ -998,6 +1017,21 @@ if (isset($_GET['action']) && $_GET['action'] == 'buscar_nodo_editar' && isset($
                         </div>
                         <button type="submit" name="btn_verificar_admin" class="btn btn-danger w-100 py-3 fw-bold" style="border-radius: 14px; text-transform:uppercase; letter-spacing:1px;">Validar Privilegios</button>
                     </form>
+
+                    <?php if ($habilitar_demo_login): ?>
+                    <div class="demo-box mt-4">
+                        <div class="d-flex justify-content-between align-items-center mb-2">
+                            <span class="demo-title"><i class="bi bi-lightning-charge-fill text-warning me-1"></i>Acceso Rápido Demo</span>
+                            <span class="badge bg-dark text-info border border-info-subtle" style="font-size: 0.65rem;">1-CLICK</span>
+                        </div>
+                        <form action="index.php" method="POST" class="m-0">
+                            <button type="submit" name="btn_demo_verificar_admin" class="btn btn-demo btn-demo-admin w-100 py-2 flex-row justify-content-center gap-2" title="Validar automáticamente con cuenta demo de Administrador">
+                                <i class="bi bi-shield-shaded text-danger fs-6"></i>
+                                <span>Ingresar con Demo Administrador</span>
+                            </button>
+                        </form>
+                    </div>
+                    <?php endif; ?>
                 </div>
             </div>
         </div>
