@@ -56,8 +56,10 @@ if ($rol_lower !== 'administrador' && $rol_lower !== 'tecnico' && $rol_lower !==
     exit();
 }
 
-// Determinar si es administrador (para habilitar o restringir edición en vistas)
+// Determinar roles para habilitar o restringir acciones en vistas
 $es_admin = ($rol_lower === 'administrador');
+$es_tecnico = in_array($rol_lower, ['tecnico', 'técnico'], true);
+$puede_cambiar_estado = ($es_admin || $es_tecnico);
 
 // OBTENER FOTO DE PERFIL DEL USUARIO
 $usuario_actual = $_SESSION['usuario'] ?? '';
@@ -246,6 +248,7 @@ if($deptos_res) {
         }
         .timer-display { font-family: 'Orbitron'; font-size: 0.95rem; font-weight: bold; }
         .btn-action-group { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 15px; }
+        .btn-action-group-single { display: grid; grid-template-columns: 1fr; gap: 6px; margin-top: 15px; }
         .btn-action-card { background: #0f172a; border: 1px solid rgba(255,255,255,0.05); color: white; padding: 8px 2px; border-radius: 10px; display: flex; flex-direction: column; align-items: center; cursor: pointer; transition: 0.2s; }
         .btn-action-card:hover { background: var(--accent-soft); border-color: var(--accent); }
         .btn-action-card i { font-size: 1.1rem; margin-bottom: 3px; }
@@ -529,18 +532,16 @@ if($deptos_res) {
                     </div>
 
                     <?php if ($es_admin): ?>
-                        <!-- ACCIONES DE EDICIÓN EXCLUSIVAS PARA ADMINISTRADORES -->
+                        <!-- ACCIONES COMPLETAS PARA ADMINISTRADORES -->
                         <div class="btn-action-group">
                             <div onclick="asignarTicket(<?php echo $row['id']; ?>)" class="btn-action-card"><i class="bi bi-person-plus text-info"></i><span>Asignar</span></div>
                             <div onclick="extenderTiempo(<?php echo $row['id']; ?>)" class="btn-action-card"><i class="bi bi-clock-history text-primary"></i><span>+Tiempo</span></div>
                             <div onclick="resolverTicket(<?php echo $row['id']; ?>, '<?php echo htmlspecialchars($row['estado'], ENT_QUOTES); ?>', '<?php echo htmlspecialchars(addslashes($row['detalle_resolucion'] ?? ''), ENT_QUOTES); ?>')" class="btn-action-card"><i class="bi bi-check2-circle text-success"></i><span>Estado</span></div>
                         </div>
-                    <?php else: ?>
-                        <!-- VISTA DE SOLO LECTURA PARA TÉCNICOS -->
-                        <div class="mt-3 text-center">
-                            <span class="badge bg-secondary bg-opacity-10 text-secondary w-100 py-2 border border-secondary border-opacity-25" style="font-size: 0.75rem;">
-                                <i class="bi bi-eye me-1"></i> Modo Solo Lectura
-                            </span>
+                    <?php elseif ($es_tecnico): ?>
+                        <!-- ÚNICAMENTE CAMBIO DE ESTADO PARA TÉCNICOS -->
+                        <div class="btn-action-group-single">
+                            <div onclick="resolverTicket(<?php echo $row['id']; ?>, '<?php echo htmlspecialchars($row['estado'], ENT_QUOTES); ?>', '<?php echo htmlspecialchars(addslashes($row['detalle_resolucion'] ?? ''), ENT_QUOTES); ?>')" class="btn-action-card"><i class="bi bi-check2-circle text-success"></i><span>Cambiar Estado</span></div>
                         </div>
                     <?php endif; ?>
                 </div>
@@ -565,6 +566,9 @@ if($deptos_res) {
 
     <script>
         const esAdmin = <?php echo $es_admin ? 'true' : 'false'; ?>;
+        const esTecnico = <?php echo $es_tecnico ? 'true' : 'false'; ?>;
+        const puedeCambiarEstado = <?php echo $puede_cambiar_estado ? 'true' : 'false'; ?>;
+
         const rawChartMes = <?php echo json_encode($chart_mes); ?>;
         const rawChartAnio = <?php echo json_encode($chart_anio); ?>;
         const rawChartHist = {
@@ -984,13 +988,14 @@ if($deptos_res) {
         }
 
         async function resolverTicket(id, estadoActual = 'En curso', detallePrevio = '') {
-            if(!esAdmin) return;
+            if(!puedeCambiarEstado) return;
             const { value: f } = await Swal.fire({
                 title: 'CAMBIAR ESTADO DEL TICKET',
                 customClass: { popup: 'neo-swal-popup', title: 'neo-swal-title' },
                 html: `
                     <label class="small text-secondary d-block text-start mb-1 fw-bold">Seleccionar Estado</label>
                     <select id="s-est" class="neo-swal-select w-100 mb-3">
+                        <option value="Nuevo" ${estadoActual === 'Nuevo' ? 'selected' : ''}>Nuevo</option>
                         <option value="En curso" ${estadoActual === 'En curso' ? 'selected' : ''}>En curso</option>
                         <option value="Resuelto" ${estadoActual === 'Resuelto' ? 'selected' : ''}>Resuelto</option>
                         <option value="Cerrado" ${estadoActual === 'Cerrado' ? 'selected' : ''}>Cerrado</option>
@@ -1007,13 +1012,14 @@ if($deptos_res) {
         }
 
         function enviarAccion(datos) {
-            if(!esAdmin) return;
+            if (!puedeCambiarEstado) return;
+            if (datos.accion !== 'resolver' && !esAdmin) return;
+
             const fd = new FormData();
             for (let k in datos) fd.append(k, datos[k]);
             fetch('tickets_procesar.php', { method: 'POST', body: fd })
             .then(r => r.json()).then(d => { 
                 if(d.status === 'success') {
-                    // CAMBIO DINÁMICO DE CONTADORES SI EL BACKEND DEVUELVE LOS NUEVOS STATS
                     if(d.stats) {
                         document.getElementById('stat-total').innerText = d.stats.total;
                         document.getElementById('stat-nuevos').innerText = d.stats.nuevos;
@@ -1029,7 +1035,6 @@ if($deptos_res) {
                         showConfirmButton: false, 
                         timer: 1000 
                     }).then(() => {
-                        // Opcional: Recargar o actualizar la tarjeta en vivo sin recargar la página completa
                         location.reload(); 
                     });
                 } else {
